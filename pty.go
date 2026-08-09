@@ -1,32 +1,27 @@
 package claudebox
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
-	"net/url"
 	"os/user"
-	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/creack/pty"
 )
 
-// SandboxedPTY represents a PTY running inside a gVisor sandbox.
+// SandboxedPTY is a single interactive shell running inside a Sandbox.
+// Multiple SandboxedPTYs can share one Sandbox — each one is its own
+// runsc-exec'd process with its own PTY master.
 type SandboxedPTY struct {
-	ptmx        *os.File
-	cmd         *exec.Cmd
-	output      chan []byte
-	done        chan struct{}
-	bundleDir   string
-	stateDir    string
-	containerID string
-	PastaNetns  *PastaNetns
+	ptmx    *os.File
+	cmd     *exec.Cmd
+	output  chan []byte
+	done    chan struct{}
+	sandbox *Sandbox
 }
 
 // DefaultShell returns the user's default shell.
@@ -46,133 +41,66 @@ func DefaultShell() string {
 	return "/bin/sh"
 }
 
-// SpawnSandboxedPTY creates a sandboxed terminal inside a gVisor container
-// with pasta network isolation. Returns a SandboxedPTY that can be used to
-// read/write to the terminal.
-func SpawnSandboxedPTY(shell string, cols, rows uint16, cellW, cellH int, extraEnv []string, allowedLANRanges []string, proxyAllowPort int, mountHome bool, extraMounts []MountSpec) (*SandboxedPTY, error) {
+// NewPTY spawns a fresh shell inside the already-running sandbox and returns
+// a SandboxedPTY connected to it. The sandbox outlives the shell.
+//
+// Implementation note: we allocate a host-side PTY pair and hand the slave to
+// `runsc exec` as stdin/stdout/stderr. runsc's --console-socket path fails
+// under gVisor rootless ("not a typewriter") when terminal=true is set in the
+// process spec, so we bypass that and let stdio passthrough give the shell a
+// TTY the normal way.
+func (s *Sandbox) NewPTY(shell string, cols, rows uint16, cellW, cellH int) (*SandboxedPTY, error) {
 	if shell == "" {
 		shell = DefaultShell()
 	}
+	if strings.HasPrefix(shell, "-") {
+		// runsc's flag parser stops at the container ID, so a leading '-'
+		// can't inject flags — but it would fail deep inside runsc with an
+		// opaque "executable not found". Reject it here for a clear error.
+		return nil, fmt.Errorf("invalid shell %q: must not start with '-'", shell)
+	}
 
-	// Create temp dirs for bundle and state
-	bundleDir, err := os.MkdirTemp("", "claudebox-bundle-")
+	u, err := user.Current()
 	if err != nil {
-		return nil, fmt.Errorf("create bundle dir: %w", err)
+		return nil, fmt.Errorf("get current user: %w", err)
+	}
+	home := u.HomeDir
+	path := os.Getenv("PATH")
+	if path == "" {
+		path = "/usr/bin:/bin"
 	}
 
-	stateDir, err := os.MkdirTemp("", "claudebox-state-")
-	if err != nil {
-		os.RemoveAll(bundleDir)
-		return nil, fmt.Errorf("create state dir: %w", err)
-	}
-
-	cleanup := func() {
-		os.RemoveAll(bundleDir)
-		os.RemoveAll(stateDir)
-	}
-
-	// If no explicit proxy port given, try to detect one from HTTPS_PROXY/HTTP_PROXY env vars.
-	if proxyAllowPort == 0 {
-		proxyAllowPort = detectProxyPort(extraEnv)
-	}
-
-	pastaNetns, err := StartPasta(proxyAllowPort, allowedLANRanges)
-	if err != nil {
-		cleanup()
-		return nil, fmt.Errorf("start pasta: %w", err)
-	}
-
-	// Rewrite any *_PROXY env vars pointing to 127.0.0.1 to use the pasta gateway IP,
-	// since localhost inside the namespace doesn't map to the host.
-	if pastaNetns.GatewayIP != "" {
-		rewriteLocalhostProxyEnv(extraEnv, pastaNetns.GatewayIP)
-	}
-
-	// Generate OCI bundle (after pasta so env vars have the correct proxy host)
-	if err := GenerateBundle(bundleDir, shell, extraEnv, mountHome, extraMounts); err != nil {
-		pastaNetns.Stop()
-		cleanup()
-		return nil, fmt.Errorf("generate bundle: %w", err)
-	}
-
-	containerID := filepath.Base(bundleDir)
-
-	// Set up console socket — runsc sends the PTY master FD over this
-	sockPath := filepath.Join(bundleDir, "console.sock")
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
-	if err != nil {
-		pastaNetns.Stop()
-		cleanup()
-		return nil, fmt.Errorf("listen console socket: %w", err)
-	}
-
-	// Channel to receive the PTY master from the console socket
-	type consoleResult struct {
-		file *os.File
-		err  error
-	}
-	consoleCh := make(chan consoleResult, 1)
-	go func() {
-		defer listener.Close()
-		conn, err := listener.AcceptUnix()
-		if err != nil {
-			consoleCh <- consoleResult{err: fmt.Errorf("accept: %w", err)}
-			return
-		}
-		defer conn.Close()
-		f, err := recvFd(conn)
-		consoleCh <- consoleResult{file: f, err: err}
-	}()
-
-	// Run runsc inside pasta's network namespace via nsenter
 	cmd := exec.Command("nsenter",
-		"--user="+pastaNetns.UserNsPath,
-		"--net="+pastaNetns.NsPath,
+		"--user="+s.pastaNetns.UserNsPath,
+		"--net="+s.pastaNetns.NsPath,
 		"--preserve-credentials",
 		"--",
 		"runsc",
-		"--root="+stateDir,
+		"--root="+s.stateDir,
 		"--rootless",
 		"--platform=systrap",
 		"--network=host",
 		"--ignore-cgroups",
-		"run",
-		"--bundle="+bundleDir,
-		"--console-socket="+sockPath,
-		containerID,
+		"exec",
+		"--cwd="+home,
+		"--env=TERM=xterm-256color",
+		"--env=HOME="+home,
+		"--env=PATH="+path,
+		"--env=USER="+u.Username,
+		"--env=SHELL="+shell,
+		s.containerID,
+		// NOTE: no "--" separator here. runsc's flag parsing (gVisor's fork
+		// of Go's flag package) stops at the first positional — the container
+		// ID — so everything after it is verbatim command argv. A literal
+		// "--" would be executed as the command itself.
+		shell, "-l",
 	)
-	var runscStderr bytes.Buffer
-	cmd.Stderr = &runscStderr
 
-	if err := cmd.Start(); err != nil {
-		listener.Close()
-		pastaNetns.Stop()
-		cleanup()
-		return nil, fmt.Errorf("start runsc: %w", err)
+	ptmx, err := pty.Start(cmd)
+	if err != nil {
+		return nil, fmt.Errorf("pty.Start runsc exec: %w", err)
 	}
 
-	// Wait for console PTY master from runsc (with timeout)
-	var result consoleResult
-	select {
-	case result = <-consoleCh:
-	case <-time.After(10 * time.Second):
-		cmd.Process.Kill()
-		cmd.Wait()
-		pastaNetns.Stop()
-		cleanup()
-		return nil, fmt.Errorf("timeout waiting for console socket from runsc\nstderr: %s", runscStderr.String())
-	}
-	if result.err != nil {
-		cmd.Process.Kill()
-		cmd.Wait()
-		pastaNetns.Stop()
-		cleanup()
-		return nil, fmt.Errorf("receive console fd: %w", result.err)
-	}
-
-	ptmx := result.file
-
-	// Set initial terminal size
 	pty.Setsize(ptmx, &pty.Winsize{
 		Rows: rows,
 		Cols: cols,
@@ -181,14 +109,11 @@ func SpawnSandboxedPTY(shell string, cols, rows uint16, cellW, cellH int, extraE
 	})
 
 	p := &SandboxedPTY{
-		ptmx:        ptmx,
-		cmd:         cmd,
-		output:      make(chan []byte, 256),
-		done:        make(chan struct{}),
-		bundleDir:   bundleDir,
-		stateDir:    stateDir,
-		containerID: containerID,
-		PastaNetns:  pastaNetns,
+		ptmx:    ptmx,
+		cmd:     cmd,
+		output:  make(chan []byte, 256),
+		done:    make(chan struct{}),
+		sandbox: s,
 	}
 
 	go p.readLoop()
@@ -251,66 +176,19 @@ func (p *SandboxedPTY) Fd() int {
 	return int(p.ptmx.Fd())
 }
 
-// Close terminates the sandboxed process and cleans up all resources.
+// Close terminates this shell. The parent sandbox is not affected.
 func (p *SandboxedPTY) Close() {
-	if p.cmd.Process != nil {
+	if p.cmd != nil && p.cmd.Process != nil {
 		p.cmd.Process.Signal(syscall.SIGHUP)
 	}
-	p.ptmx.Close()
-
+	if p.ptmx != nil {
+		p.ptmx.Close()
+	}
 	go func() {
-		p.cmd.Wait()
-		if p.containerID != "" {
-			exec.Command("runsc", "--root="+p.stateDir, "kill", p.containerID, "KILL").Run()
-			exec.Command("runsc", "--root="+p.stateDir, "delete", p.containerID).Run()
-		}
-		if p.bundleDir != "" {
-			os.RemoveAll(p.bundleDir)
-		}
-		if p.stateDir != "" {
-			os.RemoveAll(p.stateDir)
-		}
-		if p.PastaNetns != nil {
-			p.PastaNetns.Stop()
+		if p.cmd != nil {
+			p.cmd.Wait()
 		}
 	}()
-}
-
-// detectProxyPort extracts the port from HTTPS_PROXY or HTTP_PROXY env vars.
-func detectProxyPort(env []string) int {
-	for _, e := range env {
-		for _, prefix := range []string{"HTTPS_PROXY=", "HTTP_PROXY="} {
-			if strings.HasPrefix(e, prefix) {
-				if u, err := url.Parse(strings.TrimPrefix(e, prefix)); err == nil {
-					if p := u.Port(); p != "" {
-						var port int
-						fmt.Sscanf(p, "%d", &port)
-						if port > 0 {
-							return port
-						}
-					}
-				}
-			}
-		}
-	}
-	return 0
-}
-
-// rewriteLocalhostProxyEnv rewrites HTTPS_PROXY and HTTP_PROXY env vars that
-// point to 127.0.0.1 to use gatewayIP instead, since localhost inside a
-// network namespace doesn't reach the host.
-func rewriteLocalhostProxyEnv(env []string, gatewayIP string) {
-	for i, e := range env {
-		for _, prefix := range []string{"HTTPS_PROXY=", "HTTP_PROXY="} {
-			if strings.HasPrefix(e, prefix) {
-				val := strings.TrimPrefix(e, prefix)
-				if u, err := url.Parse(val); err == nil && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost") {
-					u.Host = gatewayIP + ":" + u.Port()
-					env[i] = prefix + u.String()
-				}
-			}
-		}
-	}
 }
 
 // recvFd receives a file descriptor over a Unix socket via SCM_RIGHTS.

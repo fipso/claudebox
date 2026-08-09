@@ -3,6 +3,7 @@ package claudebox
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"os/exec"
 	"strings"
 	"time"
@@ -141,8 +142,15 @@ func blockLANAccess(userNsPath, nsPath string, proxyAllowHost string, proxyAllow
 
 	// Allow user-configured LAN ranges before blocking.
 	for _, cidr := range allowedRanges {
+		_, ipNet, err := net.ParseCIDR(cidr)
+		if err != nil {
+			return fmt.Errorf("invalid LAN range %q: %w", cidr, err)
+		}
+		if ones, _ := ipNet.Mask.Size(); ones == 0 {
+			return fmt.Errorf("LAN range %q matches everything and would disable LAN blocking", cidr)
+		}
 		iptCmd := "iptables"
-		if strings.Contains(cidr, ":") {
+		if ipNet.IP.To4() == nil {
 			iptCmd = "ip6tables"
 		}
 		cmd := exec.Command("nsenter",
@@ -157,13 +165,19 @@ func blockLANAccess(userNsPath, nsPath string, proxyAllowHost string, proxyAllow
 		}
 	}
 
-	// IPv4 private and special ranges
+	// IPv4 private and special ranges. Note: 100.64.0.0/10 (CGNAT) is also
+	// used by Tailscale — users who need it can re-allow it via --lan-range.
 	ipv4Ranges := []string{
 		"10.0.0.0/8",
+		"100.64.0.0/10",
 		"172.16.0.0/12",
+		"192.0.0.0/24",
 		"192.168.0.0/16",
+		"198.18.0.0/15",
 		"169.254.0.0/16",
 		"127.0.0.0/8",
+		"224.0.0.0/4", // multicast (mDNS, SSDP, LLMNR)
+		"240.0.0.0/4", // reserved
 	}
 
 	// IPv6 private and link-local ranges
@@ -171,6 +185,7 @@ func blockLANAccess(userNsPath, nsPath string, proxyAllowHost string, proxyAllow
 		"fc00::/7",
 		"fe80::/10",
 		"::1/128",
+		"ff00::/8", // multicast
 	}
 
 	var errs []string

@@ -23,10 +23,10 @@ func (s *stringSlice) Set(v string) error {
 
 func main() {
 	var (
-		mounts       stringSlice
-		lanRanges    stringSlice
-		noMountHome  bool
-		proxyPort    int
+		mounts      stringSlice
+		lanRanges   stringSlice
+		noMountHome bool
+		proxyPort   int
 	)
 
 	flag.Var(&mounts, "mount", "extra bind mount in /path:ro or /path:rw format (repeatable)")
@@ -44,20 +44,17 @@ func main() {
 		shell = claudebox.DefaultShell()
 	}
 
-	// Parse mount specs
 	var mountSpecs []claudebox.MountSpec
 	for _, m := range mounts {
 		path, mode := parseMountFlag(m)
 		mountSpecs = append(mountSpecs, claudebox.MountSpec{Path: path, Mode: mode})
 	}
 
-	// Get current terminal size
 	cols, rows := uint16(80), uint16(24)
 	if w, h, err := term.GetSize(int(os.Stdin.Fd())); err == nil {
 		cols, rows = uint16(w), uint16(h)
 	}
 
-	// Put terminal in raw mode
 	oldState, err := term.MakeRaw(int(os.Stdin.Fd()))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to set raw mode: %v\n", err)
@@ -65,15 +62,27 @@ func main() {
 	}
 	defer term.Restore(int(os.Stdin.Fd()), oldState)
 
-	spty, err := claudebox.SpawnSandboxedPTY(shell, cols, rows, 8, 16, nil, lanRanges, proxyPort, !noMountHome, mountSpecs)
+	sb, err := claudebox.NewSandbox(claudebox.SandboxConfig{
+		AllowedLAN:     lanRanges,
+		ProxyAllowPort: proxyPort,
+		MountHome:      !noMountHome,
+		ExtraMounts:    mountSpecs,
+	})
 	if err != nil {
 		term.Restore(int(os.Stdin.Fd()), oldState)
-		fmt.Fprintf(os.Stderr, "failed to spawn sandbox: %v\n", err)
+		fmt.Fprintf(os.Stderr, "failed to create sandbox: %v\n", err)
+		os.Exit(1)
+	}
+	defer sb.Close()
+
+	spty, err := sb.NewPTY(shell, cols, rows, 8, 16)
+	if err != nil {
+		term.Restore(int(os.Stdin.Fd()), oldState)
+		fmt.Fprintf(os.Stderr, "failed to spawn shell: %v\n", err)
 		os.Exit(1)
 	}
 	defer spty.Close()
 
-	// Handle SIGWINCH for terminal resize
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGWINCH)
 	go func() {
@@ -84,7 +93,6 @@ func main() {
 		}
 	}()
 
-	// Forward stdin to sandbox
 	go func() {
 		buf := make([]byte, 1024)
 		for {
@@ -98,7 +106,6 @@ func main() {
 		}
 	}()
 
-	// Forward sandbox output to stdout
 	for {
 		select {
 		case data := <-spty.Output():

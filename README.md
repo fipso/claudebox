@@ -8,7 +8,8 @@ Sandboxed terminal spawning using [gVisor](https://gvisor.dev/) + [pasta](https:
 2. Sets up NAT networking with `pasta` (internet access, local IPs blocked)
 3. Generates an OCI bundle and launches `runsc` (gVisor) for syscall-level isolation
 4. Host filesystem is mounted read-only; home directory is writable by default
-5. Private IP ranges (RFC 1918, link-local, loopback) are blocked via iptables
+5. Private IP ranges (RFC 1918, CGNAT, link-local, loopback, multicast, and reserved ranges) are blocked via iptables
+6. Sandboxed processes run with `noNewPrivileges` and a minimal capability set (file-ownership ops only — no CAP_SYS_ADMIN, no CAP_NET_RAW), so ping, FUSE, and nested mounts do not work inside the sandbox
 
 ## Requirements
 
@@ -18,10 +19,27 @@ Sandboxed terminal spawning using [gVisor](https://gvisor.dev/) + [pasta](https:
 - `nsenter`, `unshare` �� namespace management (from util-linux)
 - `ip` — route discovery (from iproute2)
 
-On NixOS, use the included `shell.nix`:
+### NixOS
+
+Package is wrapped with `runsc`, `pasta`, `iptables`, `ip`, `nsenter`, and `unshare` on `PATH`.
 
 ```sh
-nix-shell
+# one-off / ad-hoc
+nix run path:/home/fipso/code/claudebox
+
+# install into the user profile
+nix profile install path:/home/fipso/code/claudebox
+
+# dev shell with runtime deps
+nix develop path:/home/fipso/code/claudebox
+# or: nix-shell
+```
+
+This laptop's system flake (`~/nix/nixos`) pulls the local path input and adds
+`claudebox` to `home.packages`. After a rebuild:
+
+```sh
+sudo nixos-rebuild switch --flake ~/nix/nixos#p1-gen4
 ```
 
 ## CLI Usage
@@ -35,7 +53,7 @@ Spawns a sandboxed shell attached to your terminal. If no shell is specified, yo
 | Flag | Description |
 |---|---|
 | `--mount /path:ro` | Extra bind mount (repeatable). No suffix defaults to `rw`. |
-| `--lan-range 192.168.1.0/24` | CIDR range to allow LAN access to (repeatable) |
+| `--lan-range 192.168.1.0/24` | CIDR range to allow LAN access to (repeatable). Wildcards (`0.0.0.0/0`, `::/0`) are rejected. Note: CGNAT `100.64.0.0/10` (Tailscale) is blocked by default — allow it explicitly if needed |
 | `--no-mount-home` | Don't mount home directory read-write |
 | `--proxy-port 8080` | Port to whitelist through the LAN firewall (e.g. for a local proxy) |
 
