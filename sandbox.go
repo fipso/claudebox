@@ -281,6 +281,15 @@ func (s *Sandbox) Close() {
 	}
 }
 
+func relativePathInside(base, target string) (string, bool) {
+	relative, err := filepath.Rel(base, target)
+	if err != nil || relative == ".." || filepath.IsAbs(relative) ||
+		strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return relative, true
+}
+
 // GenerateBundle creates an OCI bundle directory with config.json for runsc.
 // The rootfs is an empty directory — host / is bind-mounted read-only via the spec.
 // initArgs becomes process.args — the long-lived init for the container.
@@ -366,7 +375,7 @@ func GenerateBundle(dir string, initArgs []string, extraEnv []string, mountHome 
 
 		// Pre-create mount points inside the empty home so runsc can mount over them.
 		for _, m := range extraMounts {
-			if rel, err := filepath.Rel(home, m.Path); err == nil && !filepath.IsAbs(rel) {
+			if rel, inside := relativePathInside(home, m.Path); inside {
 				dest := filepath.Join(emptyHome, rel)
 				source := m.Path
 				if resolved, err := filepath.EvalSymlinks(source); err == nil {
