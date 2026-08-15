@@ -46,13 +46,19 @@ sudo nixos-rebuild switch --flake ~/nix/nixos#p1-gen4
 
 ```sh
 claudebox [flags] [shell]
+claudebox [flags] --exec -- command [args...]
 ```
 
-Spawns a sandboxed shell attached to your terminal. If no shell is specified, your default shell is used.
+Spawns a sandboxed login shell or an exact command attached to your terminal. If no shell is specified, your default shell is used.
 
 | Flag | Description |
 |---|---|
 | `--mount /path:ro` | Extra bind mount (repeatable). No suffix defaults to `rw`. |
+| `--cwd /path` | Absolute working directory for the shell or command. |
+| `--env KEY=VALUE` | Process environment entry (repeatable). |
+| `--exec` | Execute exact argv after `--` instead of starting a login shell. |
+| `--pum-protocol-version` | Print the supported PUM launcher protocol and exit. |
+| `--pum-runtime-check` | Verify required runtime commands and exit. |
 | `--lan-range 192.168.1.0/24` | CIDR range to allow LAN access to (repeatable). Wildcards (`0.0.0.0/0`, `::/0`) are rejected. Note: CGNAT `100.64.0.0/10` (Tailscale) is blocked by default — allow it explicitly if needed |
 | `--no-mount-home` | Don't mount home directory read-write |
 | `--proxy-port 8080` | Port to whitelist through the LAN firewall (e.g. for a local proxy) |
@@ -68,6 +74,11 @@ claudebox --mount /home/user/code/myproject bash
 
 # Hide home, only mount specific paths
 claudebox --no-mount-home --mount /home/user/.config:ro --mount /tmp/work fish
+
+# Run an exact command in a mounted project
+claudebox --no-mount-home --mount /home/user/code/app:rw \
+  --cwd /home/user/code/app --env PUM_OUTER_SANDBOX=claudebox \
+  --exec -- /usr/bin/env sh -lc 'pwd && git status --short'
 
 # Allow access to a local network range
 claudebox --lan-range 192.168.1.0/24
@@ -135,6 +146,7 @@ err = claudebox.GenerateBundle(bundleDir, "/bin/bash", nil, true, mounts)
 | `PastaNetns` | Holds state for a pasta-managed network namespace |
 | `SandboxedPTY` | PTY running inside a gVisor sandbox |
 | `SpawnSandboxedPTY()` | Create a fully sandboxed terminal (high-level) |
+| `Sandbox.NewPTYProcess()` | Execute exact argv with an optional cwd and environment. |
 | `GenerateBundle()` | Generate an OCI bundle directory with `config.json` for runsc |
 | `StartPasta()` | Create a network namespace with internet access and LAN isolation |
 | `DefaultShell()` | Returns the user's default shell |

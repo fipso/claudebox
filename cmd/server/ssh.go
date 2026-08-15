@@ -196,7 +196,7 @@ func (s *server) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request, sb *cla
 			}()
 			go func() {
 				<-pty.Done()
-				sendExitStatus(ch, 0)
+				sendExitStatus(ch, uint32(pty.ExitCode()))
 				ch.Close()
 			}()
 
@@ -220,4 +220,3 @@ func sendExitStatus(ch ssh.Channel, status uint32) {
 	binary.BigEndian.PutUint32(payload, status)
 	ch.SendRequest("exit-status", false, payload)
 }
-
