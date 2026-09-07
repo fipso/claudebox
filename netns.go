@@ -2,6 +2,7 @@ package claudebox
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"os/exec"
@@ -22,11 +23,11 @@ type PastaNetns struct {
 // but no direct access to local IPs. Returns the netns path for nsenter.
 // The gateway IP inside the namespace is mapped to the host by pasta,
 // allowing the sandbox to reach the MITM proxy.
-func StartPasta(proxyAllowPort int, allowedRanges []string) (*PastaNetns, error) {
+func StartPasta(ctx context.Context, proxyAllowPort int, allowedRanges []string) (*PastaNetns, error) {
 	// Step 1: Create a long-lived process in a new user+network namespace.
 	// --user --map-root-user: create user namespace (allows net namespace without root)
 	// --net: create network namespace
-	sleepCmd := exec.Command("unshare", "--user", "--map-root-user", "--net", "sleep", "infinity")
+	sleepCmd := exec.CommandContext(ctx, "unshare", "--user", "--map-root-user", "--net", "sleep", "infinity")
 	if err := sleepCmd.Start(); err != nil {
 		return nil, fmt.Errorf("start unshare: %w", err)
 	}
@@ -37,7 +38,7 @@ func StartPasta(proxyAllowPort int, allowedRanges []string) (*PastaNetns, error)
 
 	// Step 2: Point pasta at this PID to set up networking in its netns.
 	// pasta will configure the interface and provide NAT.
-	pastaCmd := exec.Command("pasta",
+	pastaCmd := exec.CommandContext(ctx, "pasta",
 		"--config-net",
 		"--ns-ifname", "eth0",
 		"-d",
@@ -64,6 +65,7 @@ func StartPasta(proxyAllowPort int, allowedRanges []string) (*PastaNetns, error)
 		}
 	case <-time.After(10 * time.Second):
 		pastaCmd.Process.Kill()
+		<-done
 		sleepCmd.Process.Kill()
 		sleepCmd.Wait()
 		return nil, fmt.Errorf("timeout waiting for pasta setup")
@@ -72,7 +74,7 @@ func StartPasta(proxyAllowPort int, allowedRanges []string) (*PastaNetns, error)
 	// Step 3: Discover the default gateway inside the namespace.
 	// Without --no-map-gw, pasta maps the gateway IP to the host, so the
 	// sandbox can reach the proxy via this address.
-	gwIP, err := namespaceGateway(userNsPath, nsPath)
+	gwIP, err := namespaceGateway(ctx, userNsPath, nsPath)
 	if err != nil {
 		sleepCmd.Process.Kill()
 		sleepCmd.Wait()
@@ -83,7 +85,7 @@ func StartPasta(proxyAllowPort int, allowedRanges []string) (*PastaNetns, error)
 	// pasta provides full NAT by default — without these rules, the sandbox
 	// can reach devices on the local network.
 	// The proxy is whitelisted via gwIP:proxyAllowPort before the REJECT rules.
-	if err := blockLANAccess(userNsPath, nsPath, gwIP, proxyAllowPort, allowedRanges); err != nil {
+	if err := blockLANAccess(ctx, userNsPath, nsPath, gwIP, proxyAllowPort, allowedRanges); err != nil {
 		sleepCmd.Process.Kill()
 		sleepCmd.Wait()
 		return nil, fmt.Errorf("block LAN access: %w", err)
@@ -99,8 +101,8 @@ func StartPasta(proxyAllowPort int, allowedRanges []string) (*PastaNetns, error)
 }
 
 // namespaceGateway returns the default gateway IP inside the given network namespace.
-func namespaceGateway(userNsPath, nsPath string) (string, error) {
-	out, err := exec.Command("nsenter",
+func namespaceGateway(ctx context.Context, userNsPath, nsPath string) (string, error) {
+	out, err := exec.CommandContext(ctx, "nsenter",
 		"--user="+userNsPath,
 		"--net="+nsPath,
 		"--preserve-credentials",
@@ -122,10 +124,10 @@ func namespaceGateway(userNsPath, nsPath string) (string, error) {
 
 // blockLANAccess adds iptables/ip6tables rules inside the network namespace
 // to reject all traffic to private (RFC 1918), link-local, and loopback ranges.
-func blockLANAccess(userNsPath, nsPath string, proxyAllowHost string, proxyAllowPort int, allowedRanges []string) error {
+func blockLANAccess(ctx context.Context, userNsPath, nsPath string, proxyAllowHost string, proxyAllowPort int, allowedRanges []string) error {
 	// If a proxy is configured, allow traffic to it before blocking private ranges.
 	if proxyAllowHost != "" && proxyAllowPort > 0 {
-		cmd := exec.Command("nsenter",
+		cmd := exec.CommandContext(ctx, "nsenter",
 			"--user="+userNsPath,
 			"--net="+nsPath,
 			"--preserve-credentials",
@@ -153,7 +155,7 @@ func blockLANAccess(userNsPath, nsPath string, proxyAllowHost string, proxyAllow
 		if ipNet.IP.To4() == nil {
 			iptCmd = "ip6tables"
 		}
-		cmd := exec.Command("nsenter",
+		cmd := exec.CommandContext(ctx, "nsenter",
 			"--user="+userNsPath,
 			"--net="+nsPath,
 			"--preserve-credentials",
@@ -191,7 +193,7 @@ func blockLANAccess(userNsPath, nsPath string, proxyAllowHost string, proxyAllow
 	var errs []string
 
 	for _, cidr := range ipv4Ranges {
-		cmd := exec.Command("nsenter",
+		cmd := exec.CommandContext(ctx, "nsenter",
 			"--user="+userNsPath,
 			"--net="+nsPath,
 			"--preserve-credentials",
@@ -204,7 +206,7 @@ func blockLANAccess(userNsPath, nsPath string, proxyAllowHost string, proxyAllow
 	}
 
 	for _, cidr := range ipv6Ranges {
-		cmd := exec.Command("nsenter",
+		cmd := exec.CommandContext(ctx, "nsenter",
 			"--user="+userNsPath,
 			"--net="+nsPath,
 			"--preserve-credentials",

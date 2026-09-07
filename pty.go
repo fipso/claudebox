@@ -22,6 +22,7 @@ type SandboxedPTY struct {
 	output  chan []byte
 	done    chan struct{}
 	sandbox *Sandbox
+	readErr error
 }
 
 // DefaultShell returns the user's default shell.
@@ -131,8 +132,15 @@ func (p *SandboxedPTY) readLoop() {
 			p.output <- data
 		}
 		if err != nil {
-			if err == io.EOF || isEIO(err) {
-				return
+			// EOF and EIO are how a PTY reports "the last slave fd is gone",
+			// i.e. the shell exited — the normal end of a session. Anything
+			// else ends the sandbox just as abruptly but for a reason worth
+			// naming: the caller cannot tell the two apart, and the teardown
+			// that follows (Sandbox.Close) kills the container and removes the
+			// bundle and state dirs, so an unrecorded error leaves nothing at
+			// all to diagnose afterwards.
+			if err != io.EOF && !isEIO(err) {
+				p.readErr = err
 			}
 			return
 		}
@@ -154,6 +162,14 @@ func (p *SandboxedPTY) Output() <-chan []byte {
 // Done returns a channel that is closed when the PTY process exits.
 func (p *SandboxedPTY) Done() <-chan struct{} {
 	return p.done
+}
+
+// ReadError returns the error that ended the read loop, or nil when the shell
+// simply exited (EOF/EIO). Only meaningful once Done() has fired: readLoop
+// assigns it before its deferred close(done), so a receive on Done()
+// happens-after the write and no further synchronization is needed.
+func (p *SandboxedPTY) ReadError() error {
+	return p.readErr
 }
 
 // Write sends data to the terminal.
@@ -189,6 +205,49 @@ func (p *SandboxedPTY) Close() {
 			p.cmd.Wait()
 		}
 	}()
+}
+
+// Command returns an unstarted *exec.Cmd that runs the given command
+// inside the sandbox via runsc exec with separate stdin/stdout/stderr
+// (no PTY, no terminal munging). The caller owns starting the Cmd,
+// wiring its Stdout/Stderr/Stdin, and calling Wait.
+//
+// The returned Cmd is preconfigured with nsenter+runsc exec flags,
+// TERM=dumb, and the sandbox's HOME/PATH/USER env vars. The working
+// directory inside the sandbox is set to wd.
+func (s *Sandbox) Command(wd, command string, args ...string) *exec.Cmd {
+	home := os.Getenv("HOME")
+	path := os.Getenv("PATH")
+	if path == "" {
+		path = "/usr/bin:/bin"
+	}
+	uname := os.Getenv("USER")
+
+	cmd := exec.Command("nsenter",
+		"--user="+s.pastaNetns.UserNsPath,
+		"--net="+s.pastaNetns.NsPath,
+		"--preserve-credentials",
+		"--",
+		"runsc",
+		"--root="+s.stateDir,
+		"--rootless",
+		"--platform=systrap",
+		"--network=host",
+		"--ignore-cgroups",
+		"exec",
+		"--cwd="+wd,
+		"--env=TERM=dumb",
+		"--env=HOME="+home,
+		"--env=PATH="+path,
+		"--env=USER="+uname,
+		s.containerID,
+		// NOTE: no "--" separator — runsc's flag parser stops at the
+		// container ID, so everything after it is verbatim command argv.
+		// A literal "--" would be executed as the command itself.
+		command,
+	)
+	cmd.Args = append(cmd.Args, args...)
+	return cmd
 }
 
 // recvFd receives a file descriptor over a Unix socket via SCM_RIGHTS.

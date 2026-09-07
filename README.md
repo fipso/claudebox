@@ -1,6 +1,6 @@
 # claudebox
 
-Sandboxed terminal spawning using [gVisor](https://gvisor.dev/) + [pasta](https://passt.top/). Available as a CLI tool and a Go library.
+Sandboxed terminals and pipe-connected commands using [gVisor](https://gvisor.dev/) + [pasta](https://passt.top/). Available as a CLI tool and a Go library.
 
 ## How it works
 
@@ -56,6 +56,7 @@ Spawns a sandboxed shell attached to your terminal. If no shell is specified, yo
 | `--lan-range 192.168.1.0/24` | CIDR range to allow LAN access to (repeatable). Wildcards (`0.0.0.0/0`, `::/0`) are rejected. Note: CGNAT `100.64.0.0/10` (Tailscale) is blocked by default — allow it explicitly if needed |
 | `--no-mount-home` | Don't mount home directory read-write |
 | `--proxy-port 8080` | Port to whitelist through the LAN firewall (e.g. for a local proxy) |
+| `--stdio --cwd /absolute/path -- command args...` | Run without a terminal, preserving stdin/stdout/stderr and the command's exit status. |
 
 ### Examples
 
@@ -73,21 +74,38 @@ claudebox --no-mount-home --mount /home/user/.config:ro --mount /tmp/work fish
 claudebox --lan-range 192.168.1.0/24
 ```
 
+### Headless / RPC processes
+
+```sh
+claudebox --no-mount-home --mount "$PWD" --stdio --cwd "$PWD" -- /bin/cat
+```
+
+Use pipes, not a PTY, for JSONL RPC clients such as Paseo. Command arguments
+after `--` are passed verbatim: no implicit shell and no appended `-l`.
+Diagnostics go to stderr. Input EOF closes the child's input; commands that
+ignore EOF are terminated after a grace period. SIGINT, SIGTERM and SIGHUP
+trigger bounded teardown, including cancellation during sandbox startup.
+The interactive `[shell]` mode remains unchanged.
+
+Verification: `go test ./cmd/cli -timeout 30s` exercises binary pipe integrity,
+separate stderr, nonzero/signal exit status, and termination after disconnect.
+An actual sandbox launch also requires the host's namespace and networking
+capabilities; these tests do not prove nested gVisor/Pasta support.
+
 ## Library Usage
 
 ```go
 import "claudebox"
 
-// Spawn a sandboxed PTY
-spty, err := claudebox.SpawnSandboxedPTY(
-    "",             // shell (empty = default)
-    80, 24,         // cols, rows
-    8, 16,          // cellW, cellH
-    nil,            // extra env vars
-    nil,            // allowed LAN ranges
-    true,           // mount home directory
-    nil,            // extra mounts
-)
+// One sandbox can host several interactive shells or non-terminal commands.
+sb, err := claudebox.NewSandbox(claudebox.SandboxConfig{
+    MountHome: true,
+})
+if err != nil {
+    log.Fatal(err)
+}
+defer sb.Close()
+spty, err := sb.NewPTY("", 80, 24, 8, 16)
 if err != nil {
     log.Fatal(err)
 }
@@ -110,13 +128,19 @@ spty.Resize(120, 40, 8, 16)
 <-spty.Done()
 ```
 
+For a pipe-connected command, `sb.Command(cwd, executable, args...)` returns an
+unstarted `*exec.Cmd`. Set its stdin/stdout/stderr and call `Run`, or `Start`
+followed by exactly one `Wait`. Do not race `Wait` against readers created with
+`StdoutPipe`/`StderrPipe`; drain those first or use direct file descriptors.
+An optional `SandboxConfig.Context` controls startup and sandbox lifetime.
+
 ### Lower-level API
 
 You can also use the building blocks directly:
 
 ```go
 // Set up network namespace with pasta
-netns, err := claudebox.StartPasta(0, nil)
+netns, err := claudebox.StartPasta(context.Background(), 0, nil)
 defer netns.Stop()
 
 // Generate an OCI bundle for runsc
@@ -124,7 +148,7 @@ mounts := []claudebox.MountSpec{
     {Path: "/home/user/code", Mode: "rw"},
     {Path: "/data", Mode: "ro"},
 }
-err = claudebox.GenerateBundle(bundleDir, "/bin/bash", nil, true, mounts)
+err = claudebox.GenerateBundle(bundleDir, []string{"/bin/bash", "-l"}, nil, true, mounts)
 ```
 
 ## Exported API
@@ -134,7 +158,9 @@ err = claudebox.GenerateBundle(bundleDir, "/bin/bash", nil, true, mounts)
 | `MountSpec` | Bind mount spec with `Path` and `Mode` (`"ro"` / `"rw"`) |
 | `PastaNetns` | Holds state for a pasta-managed network namespace |
 | `SandboxedPTY` | PTY running inside a gVisor sandbox |
-| `SpawnSandboxedPTY()` | Create a fully sandboxed terminal (high-level) |
+| `NewSandbox()` / `SandboxConfig` | Create a sandbox with mount/network policy and optional lifecycle context |
+| `Sandbox.NewPTY()` | Start an interactive shell inside the sandbox |
+| `Sandbox.Command()` | Prepare a non-terminal command with exact argv and cwd |
 | `GenerateBundle()` | Generate an OCI bundle directory with `config.json` for runsc |
 | `StartPasta()` | Create a network namespace with internet access and LAN isolation |
 | `DefaultShell()` | Returns the user's default shell |

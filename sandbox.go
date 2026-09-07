@@ -2,6 +2,7 @@ package claudebox
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -25,6 +26,8 @@ type MountSpec struct {
 // The shell is chosen per-PTY via Sandbox.NewPTY, not here — the sandbox
 // itself runs a long-lived init process so it can host many shells.
 type SandboxConfig struct {
+	// Context controls startup and lifetime; nil uses context.Background().
+	Context        context.Context `json:"-"`
 	ExtraEnv       []string
 	AllowedLAN     []string
 	ProxyAllowPort int
@@ -77,6 +80,10 @@ options edns0
 // container with a long-running init process. Returns a Sandbox ready to
 // host shells via NewPTY.
 func NewSandbox(cfg SandboxConfig) (*Sandbox, error) {
+	ctx := cfg.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	bundleDir, err := os.MkdirTemp("", "claudebox-bundle-")
 	if err != nil {
 		return nil, fmt.Errorf("create bundle dir: %w", err)
@@ -102,7 +109,7 @@ func NewSandbox(cfg SandboxConfig) (*Sandbox, error) {
 		proxyAllowPort = detectProxyPort(extraEnv)
 	}
 
-	pastaNetns, err := StartPasta(proxyAllowPort, cfg.AllowedLAN)
+	pastaNetns, err := StartPasta(ctx, proxyAllowPort, cfg.AllowedLAN)
 	if err != nil {
 		cleanupDirs()
 		return nil, fmt.Errorf("start pasta: %w", err)
@@ -143,11 +150,12 @@ func NewSandbox(cfg SandboxConfig) (*Sandbox, error) {
 			return
 		}
 		defer conn.Close()
+		conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 		f, err := recvFd(conn)
 		consoleCh <- consoleResult{file: f, err: err}
 	}()
 
-	cmd := exec.Command("nsenter",
+	cmd := exec.CommandContext(ctx, "nsenter",
 		"--user="+pastaNetns.UserNsPath,
 		"--net="+pastaNetns.NsPath,
 		"--preserve-credentials",
@@ -175,10 +183,26 @@ func NewSandbox(cfg SandboxConfig) (*Sandbox, error) {
 
 	var result consoleResult
 	select {
-	case result = <-consoleCh:
-	case <-time.After(10 * time.Second):
+	case <-ctx.Done():
+		listener.Close()
 		cmd.Process.Kill()
 		cmd.Wait()
+		console := <-consoleCh
+		if console.file != nil {
+			console.file.Close()
+		}
+		pastaNetns.Stop()
+		cleanupDirs()
+		return nil, ctx.Err()
+	case result = <-consoleCh:
+	case <-time.After(10 * time.Second):
+		listener.Close()
+		cmd.Process.Kill()
+		cmd.Wait()
+		console := <-consoleCh
+		if console.file != nil {
+			console.file.Close()
+		}
 		pastaNetns.Stop()
 		cleanupDirs()
 		return nil, fmt.Errorf("timeout waiting for console socket from runsc\nstderr: %s", runscStderr.String())
@@ -194,9 +218,10 @@ func NewSandbox(cfg SandboxConfig) (*Sandbox, error) {
 	// `runsc run` sends the console fd during setup, but the container state may
 	// not be loadable yet. Without this wait an immediate NewPTY (runsc exec)
 	// races the sandbox and fails with "loading sandbox: file does not exist".
-	if err := waitContainerReady(pastaNetns, stateDir, containerID, 10*time.Second); err != nil {
+	if err := waitContainerReady(ctx, pastaNetns, stateDir, containerID, 10*time.Second); err != nil {
 		cmd.Process.Kill()
 		cmd.Wait()
+		result.file.Close()
 		pastaNetns.Stop()
 		cleanupDirs()
 		return nil, fmt.Errorf("wait for container ready: %w\nstderr: %s", err, runscStderr.String())
@@ -217,12 +242,13 @@ func NewSandbox(cfg SandboxConfig) (*Sandbox, error) {
 
 // waitContainerReady polls `runsc state` (inside the sandbox's namespaces) until
 // the container reports created/running, so callers can safely exec into it.
-func waitContainerReady(ns *PastaNetns, stateDir, containerID string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
+func waitContainerReady(ctx context.Context, ns *PastaNetns, stateDir, containerID string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	var lastOut []byte
 	var lastErr error
 	for {
-		out, err := exec.Command("nsenter",
+		out, err := exec.CommandContext(ctx, "nsenter",
 			"--user="+ns.UserNsPath,
 			"--net="+ns.NsPath,
 			"--preserve-credentials",
@@ -237,7 +263,7 @@ func waitContainerReady(ns *PastaNetns, stateDir, containerID string, timeout ti
 		if err == nil && (bytes.Contains(out, []byte(`"running"`)) || bytes.Contains(out, []byte(`"created"`))) {
 			return nil
 		}
-		if time.Now().After(deadline) {
+		if ctx.Err() != nil {
 			return fmt.Errorf("timeout after %s (last err: %v, state: %s)", timeout, lastErr, strings.TrimSpace(string(lastOut)))
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -254,7 +280,9 @@ func (s *Sandbox) CreatedAt() time.Time { return s.createdAt }
 func (s *Sandbox) Config() SandboxConfig { return s.config }
 
 // Close terminates the sandbox, kills any remaining shells, and cleans up
-// all resources. Safe to call once.
+// all resources. Safe to call once. The init process reap is bounded: if
+// the nsenter+runsc pair takes longer than 5s to exit after SIGHUP, it is
+// SIGKILL'd rather than hanging the caller.
 func (s *Sandbox) Close() {
 	if s.initCmd != nil && s.initCmd.Process != nil {
 		s.initCmd.Process.Signal(syscall.SIGHUP)
@@ -264,11 +292,30 @@ func (s *Sandbox) Close() {
 	}
 
 	if s.initCmd != nil {
-		s.initCmd.Wait()
+		waitCh := make(chan struct{})
+		go func() {
+			s.initCmd.Wait()
+			close(waitCh)
+		}()
+		select {
+		case <-waitCh:
+		case <-time.After(5 * time.Second):
+			s.initCmd.Process.Kill()
+			select {
+			case <-waitCh:
+			case <-time.After(2 * time.Second):
+			}
+		}
 	}
 	if s.containerID != "" {
-		exec.Command("runsc", "--root="+s.stateDir, "kill", s.containerID, "KILL").Run()
-		exec.Command("runsc", "--root="+s.stateDir, "delete", s.containerID).Run()
+		for _, args := range [][]string{
+			{"--root=" + s.stateDir, "kill", s.containerID, "KILL"},
+			{"--root=" + s.stateDir, "delete", "--force", s.containerID},
+		} {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			exec.CommandContext(ctx, "runsc", args...).Run()
+			cancel()
+		}
 	}
 	if s.bundleDir != "" {
 		os.RemoveAll(s.bundleDir)
